@@ -26,6 +26,9 @@
 from collections import namedtuple, OrderedDict
 
 import fritzconnection
+from fritzconnection.core.exceptions import (
+    FritzActionError, FritzAuthorizationError, FritzConnectionException,
+    FritzServiceError)
 import pbr.version
 
 from lxml.etree import XMLSyntaxError  # pylint: disable=no-name-in-module
@@ -38,7 +41,7 @@ __version__ = pbr.version.VersionInfo('fritzcollectd').release_string()
 CONFIGS = []
 
 
-class FritzCollectd(object):
+class FritzCollectd:
     """ Collect data from FRITZ!Box and dispatch them to collectd """
 
     # pylint: disable=too-many-instance-attributes
@@ -55,29 +58,29 @@ class FritzCollectd(object):
     # dict: {(service, service_action):
     #           {action_argument: (value_instance, value_type)}}
     SERVICE_ACTIONS = OrderedDict([
-        (ServiceAction('WANIPConn:1', 'GetStatusInfo'),
+        (ServiceAction('WANIPConn1', 'GetStatusInfo'),
          {'NewConnectionStatus': Value('constatus', 'gauge'),
           'NewUptime': Value('uptime', 'uptime')}),
-        (ServiceAction('WANCommonIFC:1', 'GetCommonLinkProperties'),
+        (ServiceAction('WANCommonIFC1', 'GetCommonLinkProperties'),
          {'NewPhysicalLinkStatus': Value('dslstatus', 'gauge'),
           'NewLayer1DownstreamMaxBitRate': Value('downstreammax', 'bitrate'),
           'NewLayer1UpstreamMaxBitRate': Value('upstreammax', 'bitrate')}),
-        (ServiceAction('WANCommonIFC:1', 'GetAddonInfos'),
+        (ServiceAction('WANCommonIFC1', 'GetAddonInfos'),
          {'NewByteSendRate': Value('sendrate', 'bitrate'),
           'NewByteReceiveRate': Value('receiverate', 'bitrate'),
           'NewTotalBytesSent': Value('totalbytessent', 'bytes'),
           'NewTotalBytesReceived': Value('totalbytesreceived', 'bytes')}),
-        (ServiceAction('DeviceInfo:1', 'GetInfo'),
+        (ServiceAction('DeviceInfo1', 'GetInfo'),
          {'NewUpTime': Value('boxuptime', 'uptime')}),
-        (ServiceAction('LANEthernetInterfaceConfig:1', 'GetStatistics'),
+        (ServiceAction('LANEthernetInterfaceConfig1', 'GetStatistics'),
          {'NewBytesSent': Value('lan_totalbytessent', 'bytes'),
           'NewBytesReceived': Value('lan_totalbytesreceived', 'bytes')}),
-        (ServiceAction('WANCommonInterfaceConfig:1',
+        (ServiceAction('WANCommonInterfaceConfig1',
                        'GetCommonLinkProperties'),
          {'NewLayer1DownstreamMaxBitRate':
           Value('linkdownstreammax', 'bitrate'),
           'NewLayer1UpstreamMaxBitRate': Value('linkupstreammax', 'bitrate')}),
-        (ServiceAction('X_AVM-DE_Homeauto:1', 'GetGenericDeviceInfos',
+        (ServiceAction('X_AVM-DE_Homeauto1', 'GetGenericDeviceInfos',
                        'NewIndex', 'NewIndex', 'dect'),
          {'NewMultimeterPower': Value('power', 'power'),
           'NewMultimeterEnergy': Value('energy', 'power'),
@@ -97,9 +100,9 @@ class FritzCollectd(object):
     }
 
     def __init__(self,  # pylint: disable=too-many-arguments
-                 address=fritzconnection.fritzconnection.FRITZ_IP_ADDRESS,
-                 port=fritzconnection.fritzconnection.FRITZ_TCP_PORT,
-                 user=fritzconnection.fritzconnection.FRITZ_USERNAME,
+                 address=fritzconnection.core.fritzconnection.FRITZ_IP_ADDRESS,
+                 port=fritzconnection.core.fritzconnection.FRITZ_TCP_PORT,
+                 user=fritzconnection.core.fritzconnection.FRITZ_USERNAME,
                  password='',
                  hostname='',
                  plugin_instance='',
@@ -135,50 +138,66 @@ class FritzCollectd(object):
 
     def init(self):
         """ Initialize the connection to the FRITZ!Box """
-        self._fc = fritzconnection.FritzConnection(
-            address=self._fritz_address, port=self._fritz_port,
-            user=self._fritz_user, password=self._fritz_password)
+        try:
+            self._fc = fritzconnection.FritzConnection(
+                address=self._fritz_address, port=self._fritz_port,
+                user=self._fritz_user, password=self._fritz_password)
+        except FritzConnectionException as exc:
+            self._fc = None
+            raise IOError("fritzcollectd: Failed to connect to %s: %s" %
+                          (self._fritz_address, exc)) from exc
         if self._fc.modelname is None:
             self._fc = None
             raise IOError("fritzcollectd: Failed to connect to %s" %
                           self._fritz_address)
 
-        if not self._fc.call_action('WANIPConn:1', 'GetStatusInfo'):
+        try:
+            self._fc.call_action('WANIPConn1', 'GetStatusInfo')
+        except (FritzServiceError, FritzActionError) as exc:
             self._fc = None
             raise IOError("fritzcollectd: Statusinformation via UPnP is "
-                          "not enabled")
+                          "not enabled") from exc
 
         if self._fritz_password != '':
             # If the 'Allow access for applications' option is disabled,
             # the connection behaves as if it was created without password.
-            if 'WANIPConnection:1' not in self._fc.services.keys():
+            if 'WANIPConnection1' not in self._fc.services:
                 self._fc = None
                 raise IOError("fritzcollectd: Allow access for applications "
                               "is not enabled")
 
             try:
-                self._fc.call_action('WANIPConnection:1', 'GetStatusInfo')
-            except fritzconnection.AuthorizationError:
+                self._fc.call_action('WANIPConnection1', 'GetStatusInfo')
+            except FritzAuthorizationError as exc:
                 self._fc = None
                 raise IOError("fritzcollectd: Incorrect password or "
-                              "'FRITZ!Box Settings' rights for user disabled")
+                              "'FRITZ!Box Settings' rights for user "
+                              "disabled") from exc
         else:
             collectd.info("fritzcollectd: No password configured, "
                           "some values cannot be queried")
 
-        self._filter_service_actions(self.SERVICE_ACTIONS,
-                                     self._fc.actionnames)
+        self._filter_service_actions(self.SERVICE_ACTIONS, self._fc.services)
 
     @classmethod
-    def _filter_service_actions(cls, service_actions, actionnames):
+    def _filter_service_actions(cls, service_actions, services):
         """ Remove unsupported service actions """
         for service_action in list(service_actions.keys()):
-            if ((service_action.service, service_action.action)
-                    not in actionnames):
+            service = services.get(service_action.service)
+            if service is None or service_action.action not in service.actions:
                 collectd.info("fritzcollectd: Skipping unsupported service "
                               "action: {} {}".format(service_action.service,
                                                      service_action.action))
                 del service_actions[service_action]
+
+    @property
+    def connected(self):
+        """ Whether a connection to the FRITZ!Box is established """
+        return self._fc is not None
+
+    def reset(self):
+        """ Drop the connection, it is re-established by the next read """
+        self._fc = None
 
     def read(self):
         """ Read and dispatch """
@@ -213,9 +232,19 @@ class FritzCollectd(object):
                                   "{} {} {}".format(service_action.service,
                                                     service_action.action,
                                                     parameters))
-                readings = connection.call_action(
-                    service_action.service, service_action.action,
-                    **parameters)
+                try:
+                    readings = connection.call_action(
+                        service_action.service, service_action.action,
+                        **parameters)
+                except FritzAuthorizationError:
+                    if self._verbose:
+                        collectd.info("fritzcollectd: Not authorized for "
+                                      "{} {}".format(service_action.service,
+                                                     service_action.action))
+                    break
+                except FritzActionError:
+                    # e.g. index beyond the last device
+                    readings = None
                 if not readings:
                     if self._verbose:
                         collectd.info("fritzcollectd: No readings received")
@@ -270,21 +299,37 @@ def callback_configure(config):
     CONFIGS.append(FritzCollectd(**params))
 
 
+def _connect(config):
+    """ Try to connect, log instead of raising so that it can be retried """
+    try:
+        config.init()
+    except (IOError, OSError, XMLSyntaxError) as exc:
+        # Typically the network or the FRITZ!Box is not yet available after
+        # booting. The read callback retries on every interval.
+        collectd.warning('fritzcollectd: Not connected yet ({}), '
+                         'retrying at next interval'.format(exc))
+
+
 def callback_init():
     """ Init callback """
     for config in CONFIGS:
-        config.init()
+        _connect(config)
 
 
 def callback_read():
     """ Read callback """
     for config in CONFIGS:
+        if not config.connected:
+            _connect(config)
+            if not config.connected:
+                continue
         try:
             config.read()
-        except XMLSyntaxError:
-            collectd.warning('fritzcollectd: Invalid data received, '
-                             'attempting to reconnect')
-            config.init()
+        except (XMLSyntaxError, FritzConnectionException, IOError,
+                OSError) as exc:
+            collectd.warning('fritzcollectd: Read failed ({}), '
+                             'attempting to reconnect'.format(exc))
+            config.reset()
 
 
 def callback_shutdown():
