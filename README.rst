@@ -36,7 +36,7 @@ Data captured for connected FRITZ!DECT devices (requires authentication):
 
 Dependencies
 ------------
-* Python 2.7+
+* Python 3.6+
 * `fritzconnection <https://github.com/kbr/fritzconnection>`__
 * `collectd <http://collectd.org>`__ 4.9+
 
